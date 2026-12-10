@@ -1,0 +1,38 @@
+# Dependencies & Cloudflare local state
+node_modules/
+.wrangler/
+.mf/
+
+# Build & output artifacts
+dist/
+build/
+out/
+*.zip
+*.tar.gz
+
+# Environment & secrets
+.env
+.env.*
+.dev.vars
+.dev.vars.*
+*secret*
+*token*
+*credential*
+*.pem
+*.key
+wrangler.local.*
+
+# Local runtime data & logs
+*.log
+*.db
+*.sqlite
+*.sqlite3
+history.json
+settings.json
+config.local.*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

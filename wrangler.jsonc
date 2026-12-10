@@ -1,0 +1,41 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "cf-drop",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-04-01",
+  "workers_dev": true,
+  // To bind a custom domain (recommended for production), set "workers_dev": false
+  // and uncomment the routes block below:
+  // "routes": [
+  //   {
+  //     "pattern": "drop.example.com",
+  //     "custom_domain": true
+  //   }
+  // ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "DROP_ROOM",
+        "class_name": "DropRoom"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "DropRoom"
+      ]
+    }
+  ],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": true
+    },
+    "traces": {
+      "enabled": true
+    }
+  }
+}
