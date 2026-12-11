@@ -14,7 +14,7 @@ Open the page on two devices (even across different networks / 5G & broadband), 
   - **Text**: Uses P2P when open; otherwise falls back immediately to `ECDH P-256 + AES-256-GCM` end-to-end encrypted relay (`≤ 2,000` chars, `≤ 30` msgs/min/device).
   - **Emergency File Relay (`≤ 50 MB`)**: Always tries pure P2P first. Only if P2P fails (e.g. symmetric NAT), offers a one-click encrypted emergency relay button (`≤ 50 MB` per file, `≤ 100 MB` rolling hourly quota per device).
   - The server never sees plaintext filenames, file contents, or messages — and never stores files on disk, R2, or KV.
-- **Minimalist Obsidian UI**: Single-file responsive dark interface with linear SVG icons, drag-and-drop anywhere, `Ctrl+V` clipboard paste (screenshots, files, text), subtle Web Audio notifications, Screen Wake Lock, and collapsible P2P path / proxy-TUN diagnostics.
+- **Minimalist Obsidian UI**: Single-file responsive dark interface with linear SVG icons, drag-and-drop anywhere, `Ctrl+V` clipboard paste (screenshots, files, text), smart URL auto-detection with a one-click new-tab **Open** button (`http(s)://`, bare domains, IPv4 addresses), subtle Web Audio notifications, Screen Wake Lock, and collapsible P2P path / proxy-TUN diagnostics.
 - **Production Hardening Built In**:
   - Automatic HTTP → HTTPS `301` redirect + HSTS header (`localhost` exempt for dev).
   - `X-Robots-Tag: noindex, nofollow, noarchive` + `/robots.txt` disallowing crawlers.

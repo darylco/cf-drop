@@ -1339,6 +1339,7 @@ const HTML_PAGE = String.raw`<!DOCTYPE html>
         lock: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>',
         copy: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>',
         download: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
+        external: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>',
       };
 
       function getRtcConfig() {
@@ -1642,6 +1643,65 @@ const HTML_PAGE = String.raw`<!DOCTYPE html>
         return String(str).replace(/[&<>"']/g, (c) => ({
           "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
         })[c]);
+      }
+
+      const NON_URL_EXTS = new Set([
+        "txt","pdf","doc","docx","xls","xlsx","ppt","pptx","csv","md",
+        "jpg","jpeg","png","gif","webp","svg","bmp","ico","heic",
+        "mp3","mp4","mov","avi","mkv","wav","flac",
+        "zip","rar","7z","tar","gz","exe","msi","dmg","apk","ipa","iso","bin",
+        "json","jsonc","yml","yaml","xml","html","htm","css","scss","jsx","tsx",
+        "py","java","cpp","hpp","php","rb","ps1","bat","cmd","sql","db","sqlite",
+        "log","ini","cfg","conf","toml","env","bak","tmp","dll","dylib","woff","woff2","ttf","otf"
+      ]);
+
+      function extractSafeUrl(text) {
+        if (!text) return null;
+        const trimmed = String(text).trim();
+
+        // 1. Explicit http:// or https:// URL anywhere in text
+        const explicit = trimmed.match(/https?:\/\/[^\s<>"'\u3000-\u303f\uff00-\uffef]+/i);
+        if (explicit) {
+          const clean = explicit[0].replace(/[.,;:!?)\]\}]+$/, "");
+          try {
+            const u = new URL(clean);
+            if ((u.protocol === "http:" || u.protocol === "https:") && u.hostname) return u.href;
+          } catch {}
+        }
+
+        // 2. Bare domain URL (with or without www., standalone or inside text; skip emails)
+        const domainRe = /(?:^|[\s(（\[【"'，。；：、])((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}(?::\d{1,5})?(?:\/[^\s<>"'\u3000-\u303f\uff00-\uffef]*)?)/gi;
+        let dm;
+        while ((dm = domainRe.exec(trimmed)) !== null) {
+          const raw = dm[1].replace(/[.,;:!?)\]\}]+$/, "");
+          const hostPart = raw.split(/[\/:?#]/)[0].toLowerCase();
+          const tld = hostPart.slice(hostPart.lastIndexOf(".") + 1);
+          const hasPortOrPath = raw.includes("/") || raw.includes(":");
+          if (!hasPortOrPath && NON_URL_EXTS.has(tld)) continue;
+          try {
+            const u = new URL("https://" + raw);
+            if (u.hostname && u.hostname.includes(".")) return u.href;
+          } catch {}
+        }
+
+        // 3. Bare IPv4 address (with port/path, or standalone IP like 192.168.1.1)
+        const ipRe = /(?:^|[\s(（\[【"'，。；：、])((?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?:\/[^\s<>"'\u3000-\u303f\uff00-\uffef]*)?)/g;
+        let im;
+        while ((im = ipRe.exec(trimmed)) !== null) {
+          const raw = im[1].replace(/[.,;:!?)\]\}]+$/, "");
+          const ipOnly = raw.split(/[\/:?#]/)[0];
+          const octets = ipOnly.split(".").map(Number);
+          if (octets.some((n) => n < 0 || n > 255)) continue;
+          const isStandalone = raw === trimmed;
+          const hasPortOrPath = raw.includes("/") || raw.includes(":");
+          if (!isStandalone && !hasPortOrPath) continue;
+          try {
+            const u = new URL("http://" + raw);
+            if (u.hostname) return u.href;
+          } catch {}
+        }
+
+        return null;
       }
 
       function setStatus(mode, text) {
@@ -3200,6 +3260,7 @@ const HTML_PAGE = String.raw`<!DOCTYPE html>
           const dirLabel = t.direction === "in" ? "来自 " + t.peerName : "发给 " + t.peerName;
 
           if (t.kind === "text") {
+            const safeUrl = extractSafeUrl(t.text);
             item.innerHTML =
               '<div class="transfer-top">' +
                 '<div class="transfer-title">' + (t.viaRelay ? ICONS.lock : ICONS.message) + '<span>' + escapeHtml(dirLabel) + '</span></div>' +
@@ -3208,6 +3269,7 @@ const HTML_PAGE = String.raw`<!DOCTYPE html>
               '<div class="text-preview">' + escapeHtml(t.text) + '</div>' +
               '<div class="inline-actions">' +
                 '<button class="btn btn-sm" type="button" data-copy="1">' + ICONS.copy + '<span>复制</span></button>' +
+                (safeUrl ? '<a class="btn btn-sm btn-primary" href="' + escapeHtml(safeUrl) + '" target="_blank" rel="noopener noreferrer">' + ICONS.external + '<span>打开</span></a>' : '') +
               '</div>';
             item.querySelector('[data-copy="1"]').onclick = async () => {
               try {
