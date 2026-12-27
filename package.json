@@ -1,6 +1,6 @@
 {
   "name": "cf-drop",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "description": "Zero-login WebRTC P2P file & text drop with ECDH+AES-256-GCM E2EE emergency relay on Cloudflare Workers Free.",
   "type": "module",
