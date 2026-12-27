@@ -63,6 +63,18 @@ export class DropRoom extends DurableObject {
     super(ctx, env);
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     this.quotaCache = new Map();
+    this.relayQueues = new Map();
+  }
+
+  enqueueRelay(senderId, fn) {
+    const prev = this.relayQueues.get(senderId) || Promise.resolve();
+    const next = prev.then(fn, fn).finally(() => {
+      if (this.relayQueues.get(senderId) === next) {
+        this.relayQueues.delete(senderId);
+      }
+    });
+    this.relayQueues.set(senderId, next);
+    return next;
   }
 
   async getHourlyQuota(quotaKey, now) {
@@ -326,55 +338,58 @@ export class DropRoom extends DurableObject {
 
     if (ALLOWED_RELAY_FILE_CTRL.has(data.type)) {
       if (byteLen > MAX_RELAY_CTRL_BYTES) return;
-      if (attDirty) ws.serializeAttachment(sender);
       if (typeof data.to !== "string" || typeof data.id !== "string") return;
-      const targets = this.ctx.getWebSockets(data.to);
-      if (!targets || targets.length === 0) {
-        if (data.type === "relay-file-offer") {
-          this.safeSend(ws, { type: "relay-error", id: data.id, message: "目标设备已离线" });
-        }
-        return;
-      }
-
-      if (data.type === "relay-file-offer") {
-        const size = Number(data.size);
-        if (!Number.isFinite(size) || size < 0 || size > MAX_RELAY_FILE_BYTES) {
-          this.safeSend(ws, { type: "relay-error", id: data.id, message: "应急中转仅支持 ≤ 50 MB 的文件" });
+      await this.enqueueRelay(sender.id, async () => {
+        if (attDirty) ws.serializeAttachment(sender);
+        const targets = this.ctx.getWebSockets(data.to);
+        if (!targets || targets.length === 0) {
+          if (data.type === "relay-file-offer") {
+            this.safeSend(ws, { type: "relay-error", id: data.id, message: "目标设备已离线" });
+          }
           return;
         }
-        const quotaKey = sender.cid || sender.net?.ip || sender.id;
-        const q = await this.getHourlyQuota(quotaKey, now);
-        if (q.bytes + size > MAX_RELAY_BYTES_PER_HOUR) {
-          const remainMB = Math.max(0, (MAX_RELAY_BYTES_PER_HOUR - q.bytes) / (1024 * 1024)).toFixed(1);
-          this.safeSend(ws, {
-            type: "relay-error",
-            id: data.id,
-            message: "超出每小时 100 MB 应急中转总额度（当前剩余约 " + remainMB + " MB）",
+
+        if (data.type === "relay-file-offer") {
+          const size = Number(data.size);
+          if (!Number.isFinite(size) || size < 0 || size > MAX_RELAY_FILE_BYTES) {
+            this.safeSend(ws, { type: "relay-error", id: data.id, message: "应急中转仅支持 ≤ 50 MB 的文件" });
+            return;
+          }
+          const quotaKey = sender.cid || sender.net?.ip || sender.id;
+          const q = await this.getHourlyQuota(quotaKey, now);
+          if (q.bytes + size > MAX_RELAY_BYTES_PER_HOUR) {
+            const remainMB = Math.max(0, (MAX_RELAY_BYTES_PER_HOUR - q.bytes) / (1024 * 1024)).toFixed(1);
+            this.safeSend(ws, {
+              type: "relay-error",
+              id: data.id,
+              message: "超出每小时 100 MB 应急中转总额度（当前剩余约 " + remainMB + " MB）",
+            });
+            return;
+          }
+          if (typeof data.iv !== "string" || typeof data.ct !== "string") return;
+          this.safeSend(targets[0], {
+            type: "relay-file-offer",
+            from: sender.id,
+            id: sanitizeText(data.id, "rf", 24),
+            size,
+            iv: data.iv,
+            ct: data.ct,
           });
           return;
         }
-        if (typeof data.iv !== "string" || typeof data.ct !== "string") return;
+
+        if (data.type === "relay-file-done") {
+          const quotaKey = sender.cid || sender.net?.ip || sender.id;
+          await this.recordHourlyQuota(quotaKey, 0, now, true);
+        }
+
         this.safeSend(targets[0], {
-          type: "relay-file-offer",
+          type: data.type,
           from: sender.id,
           id: sanitizeText(data.id, "rf", 24),
-          size,
-          iv: data.iv,
-          ct: data.ct,
+          ackSeq: typeof data.ackSeq === "number" ? data.ackSeq : undefined,
+          totalChunks: typeof data.totalChunks === "number" ? data.totalChunks : undefined,
         });
-        return;
-      }
-
-      if (data.type === "relay-file-done") {
-        const quotaKey = sender.cid || sender.net?.ip || sender.id;
-        await this.recordHourlyQuota(quotaKey, 0, now, true);
-      }
-
-      this.safeSend(targets[0], {
-        type: data.type,
-        from: sender.id,
-        id: sanitizeText(data.id, "rf", 24),
-        ackSeq: typeof data.ackSeq === "number" ? data.ackSeq : undefined,
       });
       return;
     }
@@ -388,26 +403,28 @@ export class DropRoom extends DurableObject {
         this.safeSend(ws, { type: "relay-error", id: data.id, message: "中转分片超限" });
         return;
       }
-      const quotaKey = sender.cid || sender.net?.ip || sender.id;
-      const q = await this.getHourlyQuota(quotaKey, now);
-      if (q.bytes + approxBytes > MAX_RELAY_BYTES_PER_HOUR) {
-        this.safeSend(ws, { type: "relay-error", id: data.id, message: "已达到每小时 100 MB 应急中转上限，传输中止" });
-        return;
-      }
-      const targets = this.ctx.getWebSockets(data.to);
-      if (!targets || targets.length === 0) {
-        this.safeSend(ws, { type: "relay-error", id: data.id, message: "目标设备已离线" });
-        return;
-      }
-      await this.recordHourlyQuota(quotaKey, approxBytes, now, false);
-      if (attDirty) ws.serializeAttachment(sender);
-      this.safeSend(targets[0], {
-        type: "relay-file-chunk",
-        from: sender.id,
-        id: sanitizeText(data.id, "rf", 24),
-        seq: typeof data.seq === "number" ? data.seq : 0,
-        iv: data.iv,
-        ct: data.ct,
+      await this.enqueueRelay(sender.id, async () => {
+        const quotaKey = sender.cid || sender.net?.ip || sender.id;
+        const q = await this.getHourlyQuota(quotaKey, now);
+        if (q.bytes + approxBytes > MAX_RELAY_BYTES_PER_HOUR) {
+          this.safeSend(ws, { type: "relay-error", id: data.id, message: "已达到每小时 100 MB 应急中转上限，传输中止" });
+          return;
+        }
+        const targets = this.ctx.getWebSockets(data.to);
+        if (!targets || targets.length === 0) {
+          this.safeSend(ws, { type: "relay-error", id: data.id, message: "目标设备已离线" });
+          return;
+        }
+        await this.recordHourlyQuota(quotaKey, approxBytes, now, false);
+        if (attDirty) ws.serializeAttachment(sender);
+        this.safeSend(targets[0], {
+          type: "relay-file-chunk",
+          from: sender.id,
+          id: sanitizeText(data.id, "rf", 24),
+          seq: typeof data.seq === "number" ? data.seq : 0,
+          iv: data.iv,
+          ct: data.ct,
+        });
       });
     }
   }
@@ -1767,6 +1784,7 @@ const HTML_PAGE = String.raw`<!DOCTYPE html>
         if (inc) {
           inc.cancelled = true;
           inc.chunks = [];
+          if (inc.chunkMap) inc.chunkMap.clear();
           state.incomingFiles.delete(transferId);
           if (state.activeIncomingIdByPeer.get(inc.peerId) === transferId) {
             state.activeIncomingIdByPeer.delete(inc.peerId);
@@ -2015,8 +2033,11 @@ const HTML_PAGE = String.raw`<!DOCTYPE html>
               meta: { id: msg.id, name: String(meta.name || "file"), size: Number(msg.size || meta.size || 0), mime: String(meta.mime || "application/octet-stream") },
               peerId: msg.from,
               chunks: [],
+              chunkMap: new Map(),
+              relayChain: Promise.resolve(),
               received: 0,
               chunkCount: 0,
+              maxSeq: -1,
               startTime: 0,
               lastProgressAt: Date.now(),
               accepted: false,
@@ -2086,50 +2107,68 @@ const HTML_PAGE = String.raw`<!DOCTYPE html>
 
         if (msg.type === "relay-file-chunk") {
           const inc = state.incomingFiles.get(msg.id);
-          const t = state.transfers.get(msg.id);
-          if (!inc || !t || !inc.accepted || inc.cancelled || !inc.viaRelay) return;
-          try {
-            if (!inc.startTime) inc.startTime = performance.now();
-            const plainChunk = await decryptBytesFromPeer(msg.from, msg.iv, msg.ct);
-            inc.chunks.push(plainChunk);
-            inc.received += plainChunk.byteLength;
-            inc.chunkCount = (inc.chunkCount || 0) + 1;
-            inc.lastProgressAt = Date.now();
-            t.sent = inc.received;
-            t.lastProgressAt = Date.now();
-            if (t.status === "stalled") {
-              t.status = "active";
-              t.statusText = "加密中转接收中";
-              t.errorReason = "";
+          if (!inc || !inc.accepted || inc.cancelled || !inc.viaRelay) return;
+          inc.relayChain = (inc.relayChain || Promise.resolve()).then(async () => {
+            const t = state.transfers.get(msg.id);
+            if (!inc || !t || !inc.accepted || inc.cancelled || !inc.viaRelay) return;
+            try {
+              if (!inc.startTime) inc.startTime = performance.now();
+              const plainChunk = await decryptBytesFromPeer(msg.from, msg.iv, msg.ct);
+              if (inc.cancelled) return;
+              const seq = typeof msg.seq === "number" && msg.seq >= 0 ? msg.seq : inc.chunkCount;
+              if (!inc.chunkMap) inc.chunkMap = new Map();
+              if (!inc.chunkMap.has(seq)) {
+                inc.chunkMap.set(seq, plainChunk);
+                inc.received += plainChunk.byteLength;
+                inc.chunkCount = inc.chunkMap.size;
+                inc.maxSeq = Math.max(inc.maxSeq ?? -1, seq);
+              }
+              inc.lastProgressAt = Date.now();
+              t.sent = inc.received;
+              t.lastProgressAt = Date.now();
+              if (t.status === "stalled") {
+                t.status = "active";
+                t.statusText = "加密中转接收中";
+                t.errorReason = "";
+              }
+              if (inc.chunkCount % RELAY_ACK_EVERY === 0) {
+                wsSend({ type: "relay-file-ack", to: msg.from, id: msg.id, ackSeq: inc.maxSeq });
+              }
+              const now = performance.now();
+              if (!inc._lastUi || now - inc._lastUi > 150 || inc.received >= inc.meta.size) {
+                const elapsedSec = Math.max((now - inc.startTime) / 1000, 0.05);
+                const bps = inc.received / elapsedSec;
+                t.speed = formatBytes(bps) + "/s";
+                t.eta = bps > 0 && inc.received < inc.meta.size ? formatEta((inc.meta.size - inc.received) / bps) : "";
+                inc._lastUi = now;
+                renderTransfers();
+              }
+            } catch {
+              failTransfer(msg.id, "加密中转分片解密失败");
             }
-            if (inc.chunkCount % RELAY_ACK_EVERY === 0) {
-              wsSend({ type: "relay-file-ack", to: msg.from, id: msg.id, ackSeq: msg.seq });
-            }
-            const now = performance.now();
-            if (!inc._lastUi || now - inc._lastUi > 150 || inc.received >= inc.meta.size) {
-              const elapsedSec = Math.max((now - inc.startTime) / 1000, 0.05);
-              const bps = inc.received / elapsedSec;
-              t.speed = formatBytes(bps) + "/s";
-              t.eta = bps > 0 && inc.received < inc.meta.size ? formatEta((inc.meta.size - inc.received) / bps) : "";
-              inc._lastUi = now;
-              renderTransfers();
-            }
-          } catch {
-            failTransfer(msg.id, "加密中转分片解密失败");
-          }
+          });
           return;
         }
 
         if (msg.type === "relay-file-done") {
           const inc = state.incomingFiles.get(msg.id);
-          const t = state.transfers.get(msg.id);
-          if (inc && t && !inc.cancelled && inc.viaRelay) {
+          if (!inc || inc.cancelled || !inc.viaRelay) return;
+          inc.relayChain = (inc.relayChain || Promise.resolve()).then(async () => {
+            const t = state.transfers.get(msg.id);
+            if (!inc || !t || inc.cancelled || !inc.viaRelay) return;
+            if (typeof msg.totalChunks === "number" && inc.chunkCount !== msg.totalChunks) {
+              failTransfer(msg.id, "分片数量不完整（收到 " + inc.chunkCount + " / 预期 " + msg.totalChunks + "）");
+              return;
+            }
             if (inc.meta.size > 0 && inc.received !== inc.meta.size) {
               failTransfer(msg.id, "文件字节不完整（收到 " + formatBytes(inc.received) + " / 预期 " + formatBytes(inc.meta.size) + "）");
               return;
             }
+            const orderedChunks = inc.chunkMap
+              ? Array.from(inc.chunkMap.keys()).sort((a, b) => a - b).map((k) => inc.chunkMap.get(k))
+              : inc.chunks;
             const totalSec = Math.max((performance.now() - (inc.startTime || performance.now())) / 1000, 0.05);
-            const blob = new Blob(inc.chunks, { type: inc.meta.mime || "application/octet-stream" });
+            const blob = new Blob(orderedChunks, { type: inc.meta.mime || "application/octet-stream" });
             const url = URL.createObjectURL(blob);
             t.downloadUrl = url;
             t.sent = inc.meta.size;
@@ -2138,6 +2177,8 @@ const HTML_PAGE = String.raw`<!DOCTYPE html>
             t.errorReason = "";
             t.speed = "";
             t.eta = "";
+            if (inc.chunkMap) inc.chunkMap.clear();
+            inc.chunks = [];
             state.incomingFiles.delete(msg.id);
             renderTransfers();
             syncWakeLock();
@@ -2145,7 +2186,7 @@ const HTML_PAGE = String.raw`<!DOCTYPE html>
             playTone("done");
             showToast("已接收：" + inc.meta.name, "success");
             setPageAlertTitle("接收完成");
-          }
+          });
         }
       }
 
@@ -2252,6 +2293,11 @@ const HTML_PAGE = String.raw`<!DOCTYPE html>
             const enc = await encryptBytesForPeer(item.peerId, new Uint8Array(buf));
             if (item.cancelled) throw new Error("传输已取消");
 
+            while (state.ws && state.ws.readyState === WebSocket.OPEN && state.ws.bufferedAmount > MAX_BUFFERED && !item.cancelled) {
+              await new Promise((r) => setTimeout(r, 30));
+            }
+            if (item.cancelled) throw new Error("传输已取消");
+
             wsSend({ type: "relay-file-chunk", to: item.peerId, id: transferId, seq, iv: enc.iv, ct: enc.ct });
             seq++;
             offset += buf.byteLength;
@@ -2275,7 +2321,7 @@ const HTML_PAGE = String.raw`<!DOCTYPE html>
           }
 
           if (item.cancelled) throw new Error("传输已取消");
-          wsSend({ type: "relay-file-done", to: item.peerId, id: transferId });
+          wsSend({ type: "relay-file-done", to: item.peerId, id: transferId, totalChunks: seq });
           const totalSec = Math.max((performance.now() - start) / 1000, 0.05);
           t.status = "done";
           t.statusText = "加密中转完成 · " + formatBytes(file.size / totalSec) + "/s · " + totalSec.toFixed(1) + "s";
